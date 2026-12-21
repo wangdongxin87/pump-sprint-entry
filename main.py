@@ -1,13 +1,21 @@
-"""Pump.fun 6H paper sprint: confirmed-momentum rider.
+"""Pump.fun 6H paper sprint v2: proven-coin concentration.
 
-Thinking: most new pump.fun coins die within minutes, so buying
-every create (the equal-weight baseline) bleeds fees into dead
-curves. This bot only buys after the market has voted: real SOL
-reserves must show genuine inflow and price must already be up
-materially from creation, with enough distinct trades that one
-wallet cannot fake the signal cheaply. Exits are mechanical:
-bank a large multiple, cut a deep loss, and trail a peak once a
-position has run, because six hours leaves no time to hope.
+Dev feedback on v1 (2026-12-21): net PnL -3.937 SOL, rank
+1772/1938, 218 fills across 111 mints, below hold-cash. The
+diagnosis is overtrading: a +80% rise with 8 SOL of inflow is
+common noise on pump.fun, and 0.20 SOL stakes spread over a
+hundred coins paid fees to the curve all day. V2 therefore
+trades far less and sizes up only on proof: a coin must show
+at least 20 SOL of real inflow, at least 30 trades, and a
++150% to +400% rise inside its first half hour before it earns
+a 0.50 SOL stake (0.75 SOL once inflow passes 40 SOL, so the
+strongest proof gets the largest size), and the bot buys at
+most 30 coins in total
+so early mediocrity cannot consume the whole budget. Exits
+tighten with the same logic: cut at -30% instead of -45%,
+trail 25% below peak once up +50%, bank at 3x, and drop any
+position that has not run within about an hour, because in a
+six-hour sprint a flat coin is a fee with a ticker.
 Deterministic: no randomness, no clock, no network.
 """
 
@@ -19,23 +27,24 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ven
 import makefun_bot  # noqa: E402
 
 SOL = makefun_bot.LAMPORTS_PER_SOL
-STAKE = SOL // 5                # 0.20 SOL per position
-MIN_REAL_QUOTE = 8 * SOL        # curve must hold real inflow
-MIN_PRICE_RISE_BPS = 8_000      # +80% from creation price
-MAX_PRICE_RISE_BPS = 60_000     # skip already-vertical +600%
-MIN_TRADES = 12
-MAX_AGE_SLOTS = 9_000           # ~1h: momentum must be fresh
-TAKE_PROFIT_BPS = 25_000        # sell at 3.5x entry price
-STOP_LOSS_BPS = -4_500          # sell at -45%
-TRAIL_ARM_BPS = 8_000           # trailing stop arms at +80%
-TRAIL_DROP_BPS = 3_500          # exit 35% below peak once armed
+STAKE = SOL // 2                # 0.50 SOL: concentrate, do not sprinkle
+MIN_REAL_QUOTE = 20 * SOL       # proof of genuine inflow, not noise
+MIN_PRICE_RISE_BPS = 15_000     # +150% from creation price
+MAX_PRICE_RISE_BPS = 40_000     # skip already-vertical +400%
+MIN_TRADES = 30                 # one wallet cannot fake this cheaply
+MAX_AGE_SLOTS = 4_500           # ~30 min: momentum must be fresh
+MAX_BUYS = 30                   # hard budget: selectivity over activity
+TAKE_PROFIT_BPS = 20_000        # sell at 3x entry price
+STOP_LOSS_BPS = -3_000          # sell at -30%
+TRAIL_ARM_BPS = 5_000           # trailing stop arms at +50%
+TRAIL_DROP_BPS = 2_500          # exit 25% below peak once armed
+MAX_HOLD_SLOTS = 9_000          # ~1h: no nursing flat coins
 SLIPPAGE_BPS = 2_500
 
 first_price = {}   # mint -> price at creation (quote/token, scaled)
 peak_price = {}    # mint -> highest price seen while held
 held_since = {}    # mint -> slot first seen in positions
 bought = set()     # mints ever bought: never rebuy
-MAX_HOLD_SLOTS = 18_000  # ~2h: a 6h sprint cannot nurse a flat coin
 
 
 def price(curve):
@@ -94,32 +103,36 @@ def on_batch(state, batch):
             free -= tx
             slots += 1
 
-    # Entries: confirmed momentum only, strongest inflow first.
+    # Entries: proven coins only, strongest inflow first, hard cap.
     candidates = []
-    for mint, curve in state.curves.items():
-        if mint in bought or mint in state.positions or curve.complete:
-            continue
-        base = first_price.get(mint)
-        if not base or curve.trades < MIN_TRADES:
-            continue
-        if curve.real_quote_reserves < MIN_REAL_QUOTE:
-            continue
-        if curve.created_slot is not None and state.slot - curve.created_slot > MAX_AGE_SLOTS:
-            continue
-        p = price(curve)
-        if p <= 0:
-            continue
-        rise_bps = (p - base) * 10_000 // base
-        if MIN_PRICE_RISE_BPS <= rise_bps <= MAX_PRICE_RISE_BPS:
-            candidates.append((curve.real_quote_reserves, mint))
-    candidates.sort(reverse=True)
+    if len(bought) < MAX_BUYS:
+        for mint, curve in state.curves.items():
+            if mint in bought or mint in state.positions or curve.complete:
+                continue
+            base = first_price.get(mint)
+            if not base or curve.trades < MIN_TRADES:
+                continue
+            if curve.real_quote_reserves < MIN_REAL_QUOTE:
+                continue
+            if curve.created_slot is not None and state.slot - curve.created_slot > MAX_AGE_SLOTS:
+                continue
+            p = price(curve)
+            if p <= 0:
+                continue
+            rise_bps = (p - base) * 10_000 // base
+            if MIN_PRICE_RISE_BPS <= rise_bps <= MAX_PRICE_RISE_BPS:
+                candidates.append((curve.real_quote_reserves, mint))
+        candidates.sort(reverse=True)
 
-    for _inflow, mint in candidates:
+    for inflow, mint in candidates:
         if len(orders) >= caps["max_orders_per_batch"] or slots <= 0:
             break
+        if len(bought) >= MAX_BUYS:
+            break
         cap = state.max_buy_lamports(mint)
-        amount = min(cap, STAKE)
-        if amount < SOL // 50 or free < amount + tx:
+        stake = STAKE * 3 // 2 if inflow >= 40 * SOL else STAKE
+        amount = min(cap, stake)
+        if amount < SOL // 20 or free < amount + tx:
             continue
         orders.append({
             "side": "buy",
