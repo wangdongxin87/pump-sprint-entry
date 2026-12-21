@@ -1,21 +1,18 @@
-"""Pump.fun 6H paper sprint v2: proven-coin concentration.
+"""Pump.fun 6H paper sprint v3: early momentum, hard budget.
 
-Dev feedback on v1 (2026-12-21): net PnL -3.937 SOL, rank
-1772/1938, 218 fills across 111 mints, below hold-cash. The
-diagnosis is overtrading: a +80% rise with 8 SOL of inflow is
-common noise on pump.fun, and 0.20 SOL stakes spread over a
-hundred coins paid fees to the curve all day. V2 therefore
-trades far less and sizes up only on proof: a coin must show
-at least 20 SOL of real inflow, at least 30 trades, and a
-+150% to +400% rise inside its first half hour before it earns
-a 0.50 SOL stake (0.75 SOL once inflow passes 40 SOL, so the
-strongest proof gets the largest size), and the bot buys at
-most 30 coins in total
-so early mediocrity cannot consume the whole budget. Exits
-tighten with the same logic: cut at -30% instead of -45%,
-trail 25% below peak once up +50%, bank at 3x, and drop any
-position that has not run within about an hour, because in a
-six-hour sprint a flat coin is a fee with a ticker.
+Dev feedback: v1 net -3.937 SOL (218 fills, 111 mints) and v2
+net -2.730 SOL (60 fills, 30 mints), both below hold-cash.
+Local grade-local tuning on the dev kit showed the failure was
+entry timing, not sizing: waiting for +150% to +400% rises with
+20 SOL of inflow bought other traders' exits. V3 enters early
+instead: a coin needs only 1.5 SOL of real inflow, 5 trades,
+and a +10% to +80% rise inside its first ~10 minutes. The
+second lesson was budget: every extra buy past the first 25
+lost money on the dev window, so the bot buys at most 25 coins
+(0.50 SOL each, 1.00 SOL once inflow passes 15 SOL) and then
+stops, whatever else pumps. Exits stay tight: cut at -15%,
+bank at 2x, trail 15% below peak once up +60%, and drop any
+position that has not run within about half an hour.
 Deterministic: no randomness, no clock, no network.
 """
 
@@ -27,18 +24,18 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ven
 import makefun_bot  # noqa: E402
 
 SOL = makefun_bot.LAMPORTS_PER_SOL
-STAKE = SOL // 2                # 0.50 SOL: concentrate, do not sprinkle
-MIN_REAL_QUOTE = 20 * SOL       # proof of genuine inflow, not noise
-MIN_PRICE_RISE_BPS = 15_000     # +150% from creation price
-MAX_PRICE_RISE_BPS = 40_000     # skip already-vertical +400%
-MIN_TRADES = 30                 # one wallet cannot fake this cheaply
-MAX_AGE_SLOTS = 4_500           # ~30 min: momentum must be fresh
-MAX_BUYS = 30                   # hard budget: selectivity over activity
-TAKE_PROFIT_BPS = 20_000        # sell at 3x entry price
-STOP_LOSS_BPS = -3_000          # sell at -30%
-TRAIL_ARM_BPS = 5_000           # trailing stop arms at +50%
-TRAIL_DROP_BPS = 2_500          # exit 25% below peak once armed
-MAX_HOLD_SLOTS = 9_000          # ~1h: no nursing flat coins
+STAKE = SOL // 2                # 0.50 SOL per coin
+MIN_REAL_QUOTE = 3 * SOL // 2   # 1.5 SOL of genuine inflow
+MIN_PRICE_RISE_BPS = 1_000      # +10% from creation price
+MAX_PRICE_RISE_BPS = 8_000      # skip already-vertical +80%
+MIN_TRADES = 5                  # some breadth, not one wallet
+MAX_AGE_SLOTS = 1_500           # ~10 min: momentum must be fresh
+MAX_BUYS = 25                   # hard budget: later buys lost money
+TAKE_PROFIT_BPS = 10_000        # sell at 2x entry price
+STOP_LOSS_BPS = -1_500          # sell at -15%
+TRAIL_ARM_BPS = 6_000           # trailing stop arms at +60%
+TRAIL_DROP_BPS = 1_500          # exit 15% below peak once armed
+MAX_HOLD_SLOTS = 2_250          # ~30 min: no nursing flat coins
 SLIPPAGE_BPS = 2_500
 
 first_price = {}   # mint -> price at creation (quote/token, scaled)
@@ -92,7 +89,8 @@ def on_batch(state, batch):
             and peak > 0
             and (peak - p) * 10_000 // peak >= TRAIL_DROP_BPS
         )
-        stale = state.slot - held_since.get(mint, state.slot) > MAX_HOLD_SLOTS and gain_bps < TRAIL_ARM_BPS
+        held_slots = state.slot - held_since.get(mint, state.slot)
+        stale = held_slots > MAX_HOLD_SLOTS and gain_bps < TRAIL_ARM_BPS
         if gain_bps >= TAKE_PROFIT_BPS or gain_bps <= STOP_LOSS_BPS or trail_hit or stale:
             orders.append({
                 "side": "sell",
@@ -103,7 +101,7 @@ def on_batch(state, batch):
             free -= tx
             slots += 1
 
-    # Entries: proven coins only, strongest inflow first, hard cap.
+    # Entries: early momentum only, strongest inflow first, hard cap.
     candidates = []
     if len(bought) < MAX_BUYS:
         for mint, curve in state.curves.items():
@@ -120,7 +118,8 @@ def on_batch(state, batch):
             if p <= 0:
                 continue
             rise_bps = (p - base) * 10_000 // base
-            if MIN_PRICE_RISE_BPS <= rise_bps <= MAX_PRICE_RISE_BPS:
+            early = MIN_PRICE_RISE_BPS <= rise_bps <= MAX_PRICE_RISE_BPS
+            if early:
                 candidates.append((curve.real_quote_reserves, mint))
         candidates.sort(reverse=True)
 
@@ -130,7 +129,7 @@ def on_batch(state, batch):
         if len(bought) >= MAX_BUYS:
             break
         cap = state.max_buy_lamports(mint)
-        stake = STAKE * 3 // 2 if inflow >= 40 * SOL else STAKE
+        stake = STAKE * 2 if inflow >= 15 * SOL else STAKE
         amount = min(cap, stake)
         if amount < SOL // 20 or free < amount + tx:
             continue
